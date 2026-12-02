@@ -158,10 +158,6 @@ def jelaskan(kata, pos, expect, hanya_fn=False):
     if pos < len(kata) and tags[pos] == "dt" and pos > 0 and tags[pos - 1] == "dt":
         msgs.append("Petunjuk: penunjuk 'ento/ene' lebih banyak daripada frasa yang bisa ditutupnya.")
     return msgs
-
-
-
-
 #
 # <<< AKHIR BAGIAN 4 >>>
 # (baris ini jangan diubah — pemisah agar git bisa menggabungkan tanpa bentrok)
