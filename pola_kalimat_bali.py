@@ -205,6 +205,129 @@ def first_of(stack):
 # Jangan mengubah penanda, judul bagian di atas, atau baris batas di luar penanda.
 #
 
+BATAS_LANGKAH_DIAGNOSA = 200_000   # batas konfigurasi saat menelusuri ulang tanpa pemangkasan
+
+
+class _BatasTercapai(Exception):
+    pass
+
+
+def _cari(cand, pangkas, awal, batas=None):
+    """DFS atas konfigurasi PDA. cand[i] = tuple tag yang mungkin untuk kata ke-i
+    (transisi a, a / ε berlaku jika a termasuk cand[i])."""
+    best = {"path": [], "key": (-1, 0, 0)}
+    frontier = {"pos": -1, "expect": set()}
+    gagal = set()
+    hitung = [0]
+
+    def dfs(pos, stack, path):
+        hitung[0] += 1
+        if batas and hitung[0] > batas:
+            raise _BatasTercapai()
+        key = (pos, -len(path), -len(stack))
+        if key > best["key"]:
+            best["path"], best["key"] = list(path), key
+        if pos > frontier["pos"]:
+            frontier["pos"], frontier["expect"] = pos, set()
+        if pos == frontier["pos"]:
+            frontier["expect"] |= first_of(stack)
+        if pos == len(cand) and not stack:
+            return list(path)
+        if not stack or (pos, stack) in gagal:
+            return None
+        if pangkas and sum(MIN[x] for x in stack) > len(cand) - pos:
+            gagal.add((pos, stack))
+            return None
+        top, rest = stack[0], stack[1:]
+        for rd, pop, push, label, pno in BY_TOP.get(top, ()):
+            if rd == "":
+                r = dfs(pos, push + rest, path + [("exp", label, pno, pos, push + rest)])
+            elif pos < len(cand) and rd in cand[pos]:
+                r = dfs(pos + 1, rest, path + [("read", label, pno, pos + 1, rest)])
+            else:
+                continue
+            if r is not None:
+                return r
+        gagal.add((pos, stack))
+        return None
+
+    res = dfs(0, (awal,), [])
+    return res, best["path"], frontier["pos"], frontier["expect"]
+
+
+def run_pda(sym, pangkas=True, awal="S", diagnosa=True):
+    """Jalankan PDA. sym = barisan tag; setiap elemen boleh berupa tuple beberapa tag
+    (kata bertag ganda), maka PDA memilih tag secara nondeterministik.
+    Kembalikan (diterima, jalur, posisi terjauh, simbol yang diharapkan)."""
+    cand = tuple(x if isinstance(x, tuple) else (x,) for x in sym)
+    res, path, pos, expect = _cari(cand, pangkas, awal)
+    if res is not None:
+        return True, res, len(cand), set()
+    if pangkas and diagnosa:
+        # Ditolak: telusuri ulang TANPA pemangkasan panjang agar jalur terjauh & simbol yang
+        # diharapkan benar-benar menunjukkan tempat macet (grammar tanpa rekursi kiri dan tanpa
+        # produksi ε -> tetap berhenti); dibatasi agar kalimat sangat ambigu tetap cepat.
+        try:
+            _, path, pos, expect = _cari(cand, False, awal, BATAS_LANGKAH_DIAGNOSA)
+        except _BatasTercapai:
+            pass
+    return False, path, pos, expect
+
+
+def tag_dari_jalur(path, kata):
+    """Tag yang dipilih PDA untuk tiap kata (dari transisi baca); kata yang belum terbaca: tag utama."""
+    tags = [k.pilihan[0][0] for k in kata]
+    for kind, label, _, pos, _ in path:
+        if kind == "read":
+            tags[pos - 1] = label.split(",")[0]
+    return tags
+
+
+def pola_dari(path):
+    """'AKTIF S-P-O', 'PASIF S-P-Pelaku', 'EKSISTENSIAL P-S', atau dengan keterangan awal 'AKTIF K-S-P-K'."""
+    label = [PRODUCTIONS[pno - 1][2] for kind, _, pno, _, _ in path
+             if kind == "exp" and PRODUCTIONS[pno - 1][2]]
+    jenis_set = set(JENIS.values())
+    for i, lab in enumerate(label):
+        if lab in jenis_set and i + 1 < len(label):
+            awalan = "K-" if label[0] == "K-" else ""
+            return f"{lab} {awalan}{label[i + 1]}"
+    return None
+
+
+DAFTAR_POLA = [f"{JENIS[a]} {lab}" for a, _, lab in PRODUCTIONS if a in JENIS]
+DAFTAR_POLA += [p.replace(" ", " K-", 1) for p in list(DAFTAR_POLA)]
+
+def tabel_langkah(sym, path):
+    rows = [("0", fmt(sym), "S", "–", "S")]
+    for k, (kind, label, pno, pos, stack) in enumerate(path, 1):
+        d = f"⇒ {fmt(tuple(sym[:pos]) + stack)} ({pno})" if kind == "exp" else ""
+        rows.append((str(k), fmt(sym[pos:]), fmt(stack), label, d))
+    head = ("Langkah", "Sisa Input", "Tumpukan (puncak di kiri)", "Transisi", "Derivasi Terkiri")
+    w = [max(len(r[i]) for r in rows + [head]) for i in range(5)]
+    out = [" | ".join(h.ljust(w[i]) for i, h in enumerate(head)), "-+-".join("-" * x for x in w)]
+    out += [" | ".join(c.ljust(w[i]) for i, c in enumerate(r)) for r in rows]
+    return "\n".join(out)
+
+
+def pohon_urai(path, kata=None):
+    prods = iter(PRODUCTIONS[p - 1] for (k, _, p, _, _) in path if k == "exp")
+    words = iter(kata or [])
+
+    def build(s):
+        if s not in VARIABLES:
+            w = next(words, None)
+            return (f"{s} ({w.teks})" if w else s, [])
+        a, al, _ = next(prods)
+        return (s, [build(x) for x in al] if al else [("ε", [])])
+
+    def show(node, prefix="", last=True, root=True):
+        lines = [node[0] if root else prefix + ("└── " if last else "├── ") + node[0]]
+        np_ = "" if root else prefix + ("    " if last else "│   ")
+        for i, ch in enumerate(node[1]):
+            lines += show(ch, np_, i == len(node[1]) - 1, False)
+        return lines
+    return "\n".join(show(build("S")))
 
 
 #
