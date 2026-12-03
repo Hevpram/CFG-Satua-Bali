@@ -179,6 +179,321 @@ def jelaskan(kata, pos, expect, hanya_fn=False):
 # di antara penanda ini dan baris «AKHIR BAGIAN 5» di bawah.
 # Jangan mengubah penanda, judul bagian di atas, atau baris batas di luar penanda.
 #
+def kombinasi_tag(kata, batas=256):
+    return itertools.islice(itertools.product(*[k.pilihan for k in kata]), batas)
+
+
+def coba_penandaan(kata, batas=64):
+    """Kata bertag ganda (mis. 'teken' = pk/cc/in):
+    1) coba kombinasi tag sesuai prioritas (maks. `batas`), ambil yang pertama diterima;
+    2) jika belum ada, PDA memilih tag sendiri secara nondeterministik (semua kombinasi);
+    3) jika tetap ditolak, laporkan jalur terjauh dari semua kombinasi.
+    Tag terpilih disimpan ke objek Kata."""
+    if any(len(k.pilihan) > 1 for k in kata):
+        for kombinasi in kombinasi_tag(kata, batas):
+            sym = [t for t, _ in kombinasi]
+            ok, path, pos, expect = run_pda(sym, diagnosa=False)
+            if ok:
+                for k, (t, a) in zip(kata, kombinasi):
+                    k.tag, k.arti = t, a
+                return ok, path, pos, expect, sym
+    ok, path, pos, expect = run_pda([tuple(t for t, _ in k.pilihan) for k in kata])
+    sym = tag_dari_jalur(path, kata)
+    for k, t in zip(kata, sym):
+        k.tag, k.arti = next((tt, a) for tt, a in k.pilihan if tt == t)
+    return ok, path, pos, expect, sym
+
+
+def hanya_frasa_nomina(kata):
+    """True jika (salah satu penandaan) seluruh masukan adalah satu frasa nomina FN."""
+    return run_pda([tuple(t for t, _ in k.pilihan) for k in kata], awal="FN", diagnosa=False)[0]
+
+
+def periksa_kalimat(kalimat, verbose=False, cetak=True):
+    """Kembalikan (diterima: bool, pola atau alasan)."""
+    try:
+        kata = tokenisasi(kalimat)
+    except KataTakDikenal as ex:
+        if cetak:
+            print("  HASIL  : DITOLAK ✗ (POS tagging gagal)\n   -", ex)
+        return False, f"POS tagging gagal: {ex}"
+    if not kata:
+        return False, "kalimat kosong"
+    ok, path, pos, expect, sym = coba_penandaan(kata)
+    if cetak:
+        print("  Kata   :", " · ".join(f"{k.teks}/{k.tag}" for k in kata))
+        catatan = [k.catatan for k in kata if k.penting]
+        if catatan:
+            print("  Catatan:", "; ".join(catatan))
+        print("  Σ*     :", " ".join(sym))
+        if verbose:
+            print()
+            print(tabel_langkah(sym, path))
+            print()
+    if ok:
+        pola = pola_dari(path)
+        if cetak:
+            jenis, nama = pola.split(" ", 1)
+            print(f"  HASIL  : DITERIMA ✓  kalimat {jenis}, pola {nama}  ({len(path)} langkah PDA)")
+            if verbose:
+                print("\n  Pohon urai:\n" + "\n".join("    " + x for x in pohon_urai(path, kata).splitlines()))
+        return True, pola
+    msgs = jelaskan(kata, pos, expect, hanya_frasa_nomina(kata))
+    if cetak:
+        print("  HASIL  : DITOLAK ✗ (tidak ada jalur PDA yang menghabiskan input dengan tumpukan kosong)")
+        for m in msgs:
+            print("   -", m)
+    return False, " ".join(msgs)
+
+
+def analisis_kalimat(kalimat):
+    """Versi terstruktur dari periksa_kalimat (untuk GUI web). Tidak mencetak apa pun.
+    Kembalikan dict: kalimat, diterima, jenis, pola, kata [(teks, tag, arti)], catatan,
+    alasan (satu baris), langkah (jumlah), jejak [(langkah, sisa input, tumpukan, transisi)],
+    terjauh (True jika jejak = percobaan terjauh sebelum ditolak)."""
+    hasil = {"kalimat": kalimat.strip(), "diterima": False, "jenis": None, "pola": None,
+             "kata": [], "catatan": [], "alasan": "", "langkah": 0, "jejak": [], "terjauh": False}
+    try:
+        kata = tokenisasi(kalimat)
+    except KataTakDikenal as ex:
+        hasil["alasan"] = f"POS tagging gagal: {ex}"
+        return hasil
+    if not kata:
+        hasil["alasan"] = "kalimat kosong"
+        return hasil
+    ok, path, pos, expect, sym = coba_penandaan(kata)
+    hasil["kata"] = [(k.teks, k.tag, k.arti) for k in kata]
+    hasil["catatan"] = [k.catatan for k in kata if k.penting]
+    jejak = [("0", fmt(sym), "S", "–")]
+    for i, (kind, label, pno, p, stack) in enumerate(path, 1):
+        jejak.append((str(i), fmt(sym[p:]) or "ε", fmt(stack) or "ε", label))
+    hasil["jejak"], hasil["langkah"] = jejak, len(path)
+    if ok:
+        hasil["diterima"] = True
+        hasil["jenis"], hasil["pola"] = pola_dari(path).split(" ", 1)
+    else:
+        hasil["terjauh"] = True
+        hasil["alasan"] = " ".join(jelaskan(kata, pos, expect, hanya_frasa_nomina(kata)))
+    return hasil
+
+
+def analisis_satwa(teks):
+    """Periksa semua kalimat dalam teks satwa; kembalikan (daftar hasil analisis_kalimat, ringkasan)."""
+    daftar = [analisis_kalimat(k) for k in pecah_kalimat(teks)]
+    n, d = len(daftar), sum(1 for h in daftar if h["diterima"])
+    persen = f"{100 * d / n:.1f}".replace(".", ",") if n else "0"
+    return daftar, {"jumlah": n, "diterima": d, "ditolak": n - d,
+                    "teks": f"{d} dari {n} kalimat diterima ({persen}%)"}
+
+
+def pecah_kalimat(teks):
+    # baris yang diawali '#' adalah komentar/judul dan tidak diperiksa
+    teks = " ".join(b for b in teks.splitlines() if not b.lstrip().startswith("#"))
+    bagian = re.findall(r"[^.!?]+[.!?]*", teks)
+    return [b.strip() for b in bagian if re.search(r"\w", b)]
+
+
+def periksa_satwa(teks, verbose=False, simpan_ke=None):
+    kal = pecah_kalimat(teks)
+    hasil, per_pola = [], {}
+    for i, k in enumerate(kal, 1):
+        print(f"\n[{i}] {k}")
+        ok, info = periksa_kalimat(k, verbose=verbose)
+        hasil.append((k, ok, info))
+        if ok:
+            per_pola[info] = per_pola.get(info, 0) + 1
+    n, d = len(hasil), sum(1 for h in hasil if h[1])
+    print("\n" + "=" * 60)
+    print("RINGKASAN PEMERIKSAAN SATWA")
+    print(f"  Jumlah kalimat          : {n}")
+    print(f"  Kalimat berpola (✓)     : {d}")
+    print(f"  Kalimat tidak berpola (✗): {n - d}")
+    if n:
+        print(f"  Tingkat keberhasilan    : {d}/{n} = {d / n:.3f} ({100 * d / n:.1f}%)")
+    for p in DAFTAR_POLA + sorted(set(per_pola) - set(DAFTAR_POLA)):
+        if p in per_pola:
+            print(f"    {p:<24}: {per_pola[p]}")
+    if simpan_ke:
+        with open(simpan_ke, "w", encoding="utf-8") as f:
+            f.write(teks.rstrip() + "\n\n--- HASIL PEMERIKSAAN POLA KALIMAT ---\n")
+            for i, (k, ok, info) in enumerate(hasil, 1):
+                f.write(f"{i}. {k}\n   -> {'kalimat ' + info.replace(' ', ', pola ', 1) if ok else 'TIDAK BERPOLA: ' + info}\n")
+            if n:
+                f.write(f"\nTingkat keberhasilan: {d}/{n} = {100 * d / n:.1f}%\n")
+        print(f"  Hasil disimpan ke       : {simpan_ke}")
+    return hasil
+
+
+CONTOH = [  # (kalimat, "JENIS pola" yang diharapkan, atau None jika harus ditolak)
+    # --- aktif (6 pola jurnal) ---
+    ("I Kakua pules.", "AKTIF S-P"),
+    ("Men Brayut sebet.", "AKTIF S-P"),
+    ("I Lutung ngalih biu.", "AKTIF S-P-O"),
+    ("Pan Brayut megae di carik.", "AKTIF S-P-K"),
+    ("I Cupak ngajak I Grantang ka alas.", "AKTIF S-P-O-K"),
+    ("I Grantang dadi raja di Gelgel.", "AKTIF S-P-Pel-K"),
+    ("Men Brayut meliang pianakne baju di peken ibi.", "AKTIF S-P-O-Pel-K"),
+    ("I Siap Selem suba mulih ka umahne.", "AKTIF S-P-K"),
+    ("Anake sane meli siap sane selem ento ngomong teken I Cupak.", "AKTIF S-P-K"),
+    ("I Cupak ngalih anak sane ngubuh siap sane selem.", "AKTIF S-P-O"),
+    ("I Lutung naar biu sane nasak di punyane.", "AKTIF S-P-O-K"),
+    # --- pasif (lengkara linaksana) ---
+    ("Jajane belina.", "PASIF S-P"),
+    ("Biune daara teken I Lutung.", "PASIF S-P-Pelaku"),
+    ("Siape suba ajaka ka tegal.", "PASIF S-P-K"),
+    ("Baju ento kabeli olih Men Brayut di peken.", "PASIF S-P-Pelaku-K"),
+    ("Siap ane selem ento belina baan Pan Brayut.", "PASIF S-P-Pelaku"),
+    # --- anak kalimat relatif pasif (bersarang) ---
+    ("Baas ane katumbas olih meme mael.", "AKTIF S-P"),
+    ("Biu ane alihina teken anak ane ajaka teken I Cupak nasak.", "AKTIF S-P"),
+    ("Jaja ane gaena olih meme ento kaadep di peken.", "PASIF S-P-K"),
+    # --- pembuka satwa, eksistensial, frasa setara, partikel, varian ejaan ---
+    ("Ada kone tuturan satua I Lutung teken I Kekua.", "EKSISTENSIAL P-S"),
+    ("Ade kone tuturan satua I Lutung teken I Kekua.", "EKSISTENSIAL P-S"),
+    ("Ada kone anak tiwas di desa Gelgel.", "EKSISTENSIAL P-S-K"),
+    ("I Lutung teken I Kekua masuitra.", "AKTIF S-P"),
+    ("i kakau melaib ke alase", "AKTIF S-P-K"),
+    ("i siap selem metaluh", "AKTIF S-P"),
+    ("Ibi I Lutung luas ka tegal.", "AKTIF K-S-P-K"),
+    ("Laut I Lutung menek ka punyan biune.", "AKTIF S-P-K"),
+    ("I Kekua sebet pesan.", "AKTIF S-P"),
+    ("Men Brayut ngelah pianak telulas.", "AKTIF S-P-O"),
+    ("I Kekua ngidih biu teken I Lutung.", "AKTIF S-P-O-K"),
+    ("Uli dugas ento I Lutung tusing taen buin masuitra ajak I Kekua.", "AKTIF K-S-P-K"),
+    # --- harus ditolak ---
+    ("I Lutung teken I Kekua.", None),
+    ("I Kakua ngalih.", None),
+    ("I Kakua majalan biu.", None),
+    ("I Grantang dadi raja.", None),
+    ("I Lutung kedek lan I Kakua ngeling.", None),
+    ("I Cupak ngajak I Grantang ento ento.", None),
+    ("Belina teken Men Brayut.", None),
+    ("Biune daara teken.", None),
+    ("Siape belina Pan Brayut.", None),
+    ("I Lutung naar biu olih I Kakua.", None),
+    ("Baju olih Men Brayut kabeli.", None),
+    ("I Lutung laut menek.", None),
+    ("Sakewala I Lutung tusing nyak ngemaang.", None),
+]
+
+
+def jalankan_uji(verbose):
+    lulus = 0
+    for i, (k, harap) in enumerate(CONTOH, 1):
+        print(f"\n=== Contoh {i}: {k}")
+        ok, info = periksa_kalimat(k, verbose=verbose)
+        hasil = info if ok else None
+        sesuai = hasil == harap
+        lulus += sesuai
+        print(f"  Harapan: {harap or 'DITOLAK'} -> {'SESUAI' if sesuai else 'TIDAK SESUAI!'}")
+    print(f"\nRingkasan uji: {lulus}/{len(CONTOH)} contoh sesuai harapan.")
+    return lulus == len(CONTOH)
+
+
+def tampil_transisi():
+    print("CFG G = (V, T, P, S)")
+    print(f"  V = {{{', '.join(VARIABLES)}}}  ({len(VARIABLES)} variabel)")
+    print(f"  T = Σ = {{{', '.join(TERMINALS)}}}  ({len(TERMINALS)} terminal)")
+    print(f"  P ({len(PRODUCTIONS)} produksi):")
+    for i, (a, al, lab) in enumerate(PRODUCTIONS, 1):
+        print(f"  ({i:>2}) {a} → {fmt(al)}" + (f"    [{lab}]" if lab else ""))
+    print(f"\nPDA M = ({{q}}, Σ, Γ = V ∪ Σ, δ, q, S, ∅) — {len(TRANSITIONS)} transisi:")
+    for i, (_, _, _, label, pno) in enumerate(TRANSITIONS, 1):
+        print(f"  δ{i:<3} {label:<26} {'produksi (' + str(pno) + ')' if pno else 'terminal'}")
+
+
+def tampil_kamus():
+    for t, d in TAGS.items():
+        ws = sorted((w, a) for w, ps in KAMUS_SEMUA.items() for tg, a in ps if tg == t)
+        print(f"\n[{t}] {d} — {len(ws)} kata")
+        print("  " + ", ".join(f"{w} ({a})" for w, a in ws))
+    n_entri = sum(len(v) for v in KAMUS_SEMUA.values())
+    print(f"\nTotal: {len(KAMUS_SEMUA)} kata unik, {n_entri} entri kata-tag "
+          f"(bawaan {JUMLAH_KATA_BAWAAN} kata / {JUMLAH_ENTRI_BAWAAN} entri; sisanya dari kamus_tambahan.txt).")
+    print("Ditambah otomatis: bentuk -e/-ne/-nyane dari kata benda, dan varian ejaan "
+          "(ma-/me-, ka-/ke-, pa-/pe-, akhir -a/-e, ua/wa, ia/ya), mis. metaluh → mataluh, kekua → kakua.")
+
+
+BANTUAN = ("Perintah: 'v' tabel langkah on/off, 'uji' contoh bawaan, 'file <nama>' periksa file,\n"
+           "          'tambah <kata> <tag> [arti]' tambah kata ke kamus (pakai _ untuk kata majemuk),\n"
+           "          'tag' daftar tag, 'keluar'.")
+
+
+def interaktif():
+    print("Pemeriksa pola kalimat Bahasa Bali: aktif, pasif & eksistensial (CFG → PDA).")
+    print("Ketik satu kalimat, atau tempel paragraf satwa (lebih dari satu kalimat).")
+    print(BANTUAN + "\n")
+    verbose = False
+    while True:
+        try:
+            s = input("kalimat> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not s:
+            continue
+        low = s.lower()
+        if low in ("keluar", "exit", "quit", "q"):
+            break
+        if low == "v":
+            verbose = not verbose
+            print("  tabel langkah:", "ON" if verbose else "OFF")
+        elif low == "uji":
+            jalankan_uji(False)
+        elif low in ("tag", "bantuan", "help", "?"):
+            print(BANTUAN)
+            for t, d in TAGS.items():
+                print(f"  {t:<5} {d}")
+        elif low == "tambah" or low.startswith("tambah "):
+            bag = s.split(None, 3)
+            if len(bag) < 3:
+                print("  Pemakaian: tambah <kata> <tag> [arti], mis. 'tambah kakau nn kura-kura'")
+            else:
+                try:
+                    print("  " + tambah_kata(bag[1], bag[2].lower(), bag[3] if len(bag) > 3 else "-"))
+                except (ValueError, OSError) as ex:
+                    print("  Gagal menambah kata:", ex)
+        elif low.startswith("file "):
+            try:
+                periksa_satwa(open(s[5:].strip(), encoding="utf-8").read(), verbose)
+            except OSError as ex:
+                print("  Gagal membuka file:", ex)
+        elif len(pecah_kalimat(s)) > 1:
+            periksa_satwa(s, verbose)
+        else:
+            periksa_kalimat(s, verbose=verbose)
+        print()
+
+
+def main(argv):
+    verbose = "-v" in argv
+    simpan = "--simpan" in argv
+    args = [a for a in argv if a not in ("-v", "--simpan")]
+    if not args:
+        interaktif()
+    elif args[0] == "--uji":
+        sys.exit(0 if jalankan_uji(verbose) else 1)
+    elif args[0] == "--transisi":
+        tampil_transisi()
+    elif args[0] == "--kamus":
+        tampil_kamus()
+    elif args[0] == "--file":
+        if len(args) < 2:
+            print("Pemakaian: --file <nama_file.txt> [-v] [--simpan]")
+            sys.exit(2)
+        nama = args[1]
+        out = re.sub(r"(\.txt)?$", "_hasil.txt", nama, count=1) if simpan else None
+        periksa_satwa(open(nama, encoding="utf-8").read(), verbose, out)
+    else:
+        teks = " ".join(args)
+        if len(pecah_kalimat(teks)) > 1:
+            periksa_satwa(teks, verbose)
+        else:
+            periksa_kalimat(teks, verbose=verbose)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
 
 #
 # <<< AKHIR BAGIAN 5 >>>
