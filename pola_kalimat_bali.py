@@ -494,7 +494,6 @@ def main(argv):
 
 if __name__ == "__main__":
     main(sys.argv[1:])
-
 #
 # <<< AKHIR BAGIAN 5 >>>
 # (baris ini jangan diubah — pemisah agar git bisa menggabungkan tanpa bentrok)
